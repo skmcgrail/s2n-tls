@@ -159,7 +159,7 @@ mod rustls_bench_setup {
                         .with_protocol_versions(&[&version::TLS13])?
                         .with_root_certificates(Self::get_root_cert_store(crypto_config.sig_type));
 
-                    let config = match handshake_type {
+                    let mut config = match handshake_type {
                         HandshakeType::ServerAuth | HandshakeType::Resumption => {
                             builder.with_no_client_auth()
                         }
@@ -170,7 +170,7 @@ mod rustls_bench_setup {
                     };
 
                     if handshake_type != HandshakeType::Resumption {
-                        rustls::client::Resumption::disabled();
+                        config.resumption = rustls::client::Resumption::disabled();
                     }
 
                     Ok(cohort::RustlsConfig::Client(Arc::new(config)))

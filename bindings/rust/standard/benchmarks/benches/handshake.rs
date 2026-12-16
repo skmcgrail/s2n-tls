@@ -57,6 +57,38 @@ fn bench_handshake_for_library<T>(
             BatchSize::PerIteration,
         )
     });
+
+    // Time the whole life of a connection: creating the client and server, the
+    // handshake, and dropping them. The benchmark above builds the connections
+    // in untimed setup. That hides work that some libraries do when a
+    // connection is created: rustls generates the client key share in
+    // ClientConnection::new, while s2n-tls generates it inside the handshake.
+    // The extra benchmark keeps the existing names and results comparable.
+    let lifecycle_name = format!("{}-lifecycle", T::name());
+    bench_group.bench_function(lifecycle_name, |b| {
+        b.iter_batched_ref(
+            || {
+                if handshake_type == HandshakeType::Resumption {
+                    // generate a session ticket to store on the config
+                    let mut pair = TlsConnPair::<T, T>::from_configs(client_config, server_config);
+                    pair.handshake().unwrap();
+                    pair.round_trip_transfer(&mut [0]).unwrap();
+                    pair.shutdown().unwrap();
+                }
+            },
+            |_| {
+                let mut conn_pair = TlsConnPair::<T, T>::from_configs(client_config, server_config);
+                conn_pair.handshake().unwrap();
+                match handshake_type {
+                    HandshakeType::ServerAuth | HandshakeType::MutualAuth => {
+                        assert!(!conn_pair.server.resumed_connection())
+                    }
+                    HandshakeType::Resumption => assert!(conn_pair.server.resumed_connection()),
+                }
+            },
+            BatchSize::PerIteration,
+        )
+    });
 }
 
 fn bench_handshake_with_params(

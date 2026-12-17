@@ -39,7 +39,10 @@ fn bench_handshake_for_library<T>(
                     pair.round_trip_transfer(&mut [0]).unwrap();
                     pair.shutdown().unwrap();
                 }
-                TlsConnPair::from_configs(client_config, server_config)
+                // rustls builds the client key share when the client is created.
+                // Defer that, so that the timed handshake includes it, as it does
+                // for s2n-tls and OpenSSL.
+                TlsConnPair::from_configs_deferred_start(client_config, server_config)
             },
             |conn_pair| {
                 conn_pair.handshake().unwrap();

@@ -89,6 +89,21 @@ pub trait TlsConnection: Sized {
         io: &Rc<TestPairIO>,
     ) -> Result<Self, Box<dyn Error>>;
 
+    /// Like [`TlsConnection::new_from_config`], but a client may postpone work
+    /// that belongs to starting the handshake until the first call to
+    /// [`TlsConnection::handshake`]. The default does not defer anything.
+    ///
+    /// This is for benchmarks. rustls builds its ClientHello, including the
+    /// key share, in the client constructor, while s2n-tls and OpenSSL do it
+    /// during the handshake.
+    fn new_from_config_deferred_start(
+        mode: Mode,
+        config: &Self::Config,
+        io: &Rc<TestPairIO>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::new_from_config(mode, config, io)
+    }
+
     /// Run one handshake step: receive msgs from other connection, process, and send new msgs
     fn handshake(&mut self) -> Result<(), Box<dyn Error>>;
 
@@ -170,6 +185,19 @@ where
     pub fn from_configs(client_config: &C::Config, server_config: &S::Config) -> Self {
         let io = Rc::new(TestPairIO::default());
         let client = C::new_from_config(Mode::Client, client_config, &io).unwrap();
+        let server = S::new_from_config(Mode::Server, server_config, &io).unwrap();
+        Self { client, server, io }
+    }
+
+    /// Like [`TlsConnPair::from_configs`], but see
+    /// [`TlsConnection::new_from_config_deferred_start`]. Only the client is
+    /// deferred, and the server and IO are created here.
+    pub fn from_configs_deferred_start(
+        client_config: &C::Config,
+        server_config: &S::Config,
+    ) -> Self {
+        let io = Rc::new(TestPairIO::default());
+        let client = C::new_from_config_deferred_start(Mode::Client, client_config, &io).unwrap();
         let server = S::new_from_config(Mode::Server, server_config, &io).unwrap();
         Self { client, server, io }
     }

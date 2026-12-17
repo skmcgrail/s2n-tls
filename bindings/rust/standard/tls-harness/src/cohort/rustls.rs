@@ -24,12 +24,35 @@ pub struct RustlsConnection {
     // the rustls connection has to own the io view, because it is passed as an
     // argument to read/write rather than being part of the connection configuration
     io: ViewIO,
-    connection: Connection,
+    // `None` only while the client's start is deferred, see `start_deferred`
+    connection: Option<Connection>,
+    deferred_client: Option<Arc<ClientConfig>>,
 }
 
 impl RustlsConnection {
     pub fn connection(&self) -> &Connection {
-        &self.connection
+        self.connection
+            .as_ref()
+            .expect("the deferred client has not started its handshake")
+    }
+
+    fn connection_and_io(&mut self) -> (&mut Connection, &mut ViewIO) {
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("the deferred client has not started its handshake");
+        (connection, &mut self.io)
+    }
+
+    /// Create the `ClientConnection` of a client created with
+    /// `new_from_config_deferred_start`. `ClientConnection::new` builds the
+    /// ClientHello, including the ephemeral key share.
+    fn start_deferred(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Some(config) = self.deferred_client.take() {
+            let client = ClientConnection::new(config, ServerName::try_from("localhost")?)?;
+            self.connection = Some(Connection::Client(client));
+        }
+        Ok(())
     }
 
     /// Treat `WouldBlock` as an `Ok` value for when blocking is expected
@@ -54,7 +77,7 @@ impl RustlsConnection {
     }
 
     fn connection_common(&self) -> &CommonState {
-        match &self.connection {
+        match self.connection() {
             Connection::Client(client_connection) => client_connection,
             Connection::Server(server_connection) => server_connection,
         }
@@ -138,14 +161,22 @@ impl TlsConnection for RustlsConnection {
         config: &Self::Config,
         io: &Rc<harness::TestPairIO>,
     ) -> Result<Self, Box<dyn Error>> {
-        let connection = match config {
-            RustlsConfig::Client(config) => Connection::Client(ClientConnection::new(
-                config.clone(),
-                ServerName::try_from("localhost")?,
-            )?),
-            RustlsConfig::Server(config) => {
-                Connection::Server(ServerConnection::new(config.clone())?)
-            }
+        let mut connection = Self::new_from_config_deferred_start(mode, config, io)?;
+        connection.start_deferred()?;
+        Ok(connection)
+    }
+
+    fn new_from_config_deferred_start(
+        mode: harness::Mode,
+        config: &Self::Config,
+        io: &Rc<harness::TestPairIO>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let (connection, deferred_client) = match config {
+            RustlsConfig::Client(config) => (None, Some(config.clone())),
+            RustlsConfig::Server(config) => (
+                Some(Connection::Server(ServerConnection::new(config.clone())?)),
+                None,
+            ),
         };
 
         let io = match mode {
@@ -153,58 +184,66 @@ impl TlsConnection for RustlsConnection {
             Mode::Server => io.server_view(),
         };
 
-        Ok(Self { io, connection })
+        Ok(Self {
+            io,
+            connection,
+            deferred_client,
+        })
     }
 
     fn handshake(&mut self) -> Result<(), Box<dyn Error>> {
-        Self::ignore_block(self.connection.complete_io(&mut self.io))?;
+        self.start_deferred()?;
+        let (connection, io) = self.connection_and_io();
+        Self::ignore_block(connection.complete_io(io))?;
         Ok(())
     }
 
     fn handshake_completed(&self) -> bool {
-        !self.connection.is_handshaking()
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| !connection.is_handshaking())
     }
 
     fn send(&mut self, data: &[u8]) {
+        let (connection, io) = self.connection_and_io();
         let mut write_offset = 0;
         while write_offset < data.len() {
-            write_offset += self
-                .connection
+            write_offset += connection
                 .writer()
                 .write(&data[write_offset..data.len()])
                 .unwrap();
-            self.connection.writer().flush().unwrap();
-            self.connection.complete_io(&mut self.io).unwrap();
+            connection.writer().flush().unwrap();
+            connection.complete_io(io).unwrap();
         }
     }
 
     fn recv(&mut self, data: &mut [u8]) -> std::io::Result<()> {
+        let (connection, io) = self.connection_and_io();
         let data_len = data.len();
         let mut read_offset = 0;
         while read_offset < data.len() {
-            self.connection.complete_io(&mut self.io)?;
-            read_offset += Self::ignore_block(
-                self.connection
-                    .reader()
-                    .read(&mut data[read_offset..data_len]),
-            )?;
+            connection.complete_io(io)?;
+            read_offset +=
+                Self::ignore_block(connection.reader().read(&mut data[read_offset..data_len]))?;
         }
         Ok(())
     }
 
     fn shutdown_send(&mut self) {
-        match &mut self.connection {
+        let (connection, io) = self.connection_and_io();
+        match connection {
             Connection::Client(client_connection) => client_connection.send_close_notify(),
             Connection::Server(server_connection) => server_connection.send_close_notify(),
         }
-        self.connection.write_tls(&mut self.io).unwrap();
+        connection.write_tls(io).unwrap();
     }
 
     fn shutdown_finish(&mut self) -> bool {
-        self.connection.read_tls(&mut self.io).unwrap();
-        self.connection.process_new_packets().unwrap();
+        let (connection, io) = self.connection_and_io();
+        connection.read_tls(io).unwrap();
+        connection.process_new_packets().unwrap();
 
-        let res = self.connection.reader().read(&mut [0]);
+        let res = connection.reader().read(&mut [0]);
         matches!(res, Ok(0))
     }
 }
@@ -217,7 +256,7 @@ impl TlsInfo for RustlsConnection {
     fn get_negotiated_cipher_suite(&self) -> String {
         // let rustls cipher
         let version_prefixed_cipher = self
-            .connection
+            .connection()
             .negotiated_cipher_suite()
             .unwrap()
             .suite()
@@ -231,7 +270,7 @@ impl TlsInfo for RustlsConnection {
     }
 
     fn negotiated_tls13(&self) -> bool {
-        self.connection
+        self.connection()
             .protocol_version()
             .expect("Handshake not completed")
             == TLSv1_3
@@ -242,7 +281,7 @@ impl TlsInfo for RustlsConnection {
     }
 
     fn mutual_auth(&self) -> bool {
-        assert!(matches!(self.connection, Connection::Server(_)));
+        assert!(matches!(self.connection(), Connection::Server(_)));
         //> For servers, this is the certificate chain or the raw public key of
         //> the client, if client authentication was completed.
         //> https://docs.rs/rustls/latest/rustls/struct.CommonState.html#method.peer_certificates
@@ -319,6 +358,27 @@ mod tests {
     #[test]
     fn handshake() {
         test_utilities::handshake::<RustlsConnection, RustlsConfigBuilder>();
+    }
+
+    #[test]
+    fn handshake_deferred_start() {
+        let (client_config, server_config) = crate::harness::TlsConfigBuilderPair::<
+            RustlsConfigBuilder,
+            RustlsConfigBuilder,
+        >::default()
+        .build();
+        let mut pair =
+            crate::harness::TlsConnPair::<RustlsConnection, RustlsConnection>::from_configs_deferred_start(
+                &client_config,
+                &server_config,
+            );
+        // the client does not exist until the handshake starts
+        assert!(pair.client.connection.is_none());
+        assert!(!pair.handshake_completed());
+        pair.handshake().unwrap();
+        assert!(pair.handshake_completed());
+        pair.round_trip_transfer(&mut [0]).unwrap();
+        pair.shutdown().unwrap();
     }
 
     #[test]
